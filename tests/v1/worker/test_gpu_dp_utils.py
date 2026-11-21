@@ -1,12 +1,17 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Tests for the DP batch-descriptor sync, in particular the AND-reduced
-allow_skip_drafts flag that lets speculators skip their draft phase
-uniformly across DP ranks."""
+"""Tests for DP batch-descriptor synchronization across worker ranks."""
 
 from unittest import mock
 
+import pytest
+import torch.distributed as dist
+import torch.multiprocessing as mp
+
+from vllm.config import ParallelConfig
 from vllm.config.compilation import CUDAGraphMode
+from vllm.distributed.parallel_state import GroupCoordinator
+from vllm.utils.network_utils import get_open_port
 from vllm.v1.worker.gpu import dp_utils
 from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
 
@@ -64,3 +69,70 @@ def test_dispatch_dp1_returns_no_sync():
         allow_skip_drafts=True,
     )
     assert sync is None
+
+
+def _dbo_dispatch_worker(rank: int, port: int) -> None:
+    world_size = 2
+    dist.init_process_group(
+        "gloo",
+        init_method=f"tcp://127.0.0.1:{port}",
+        rank=rank,
+        world_size=world_size,
+    )
+    dp_group = GroupCoordinator(
+        group_ranks=[list(range(world_size))],
+        local_rank=0,
+        torch_distributed_backend="gloo",
+        use_device_communicator=False,
+        group_name="dbo_dispatch_agreement_test",
+    )
+    parallel_config = ParallelConfig(enable_dbo=True)
+    matching = [
+        BatchExecutionDescriptor(
+            cg_mode=CUDAGraphMode.FULL, num_tokens=512, num_reqs=8, num_ubatches=2
+        )
+        for _ in range(world_size)
+    ]
+    different = [
+        BatchExecutionDescriptor(
+            cg_mode=CUDAGraphMode.FULL, num_tokens=512, num_reqs=8, num_ubatches=2
+        ),
+        BatchExecutionDescriptor(
+            cg_mode=CUDAGraphMode.NONE, num_tokens=300, num_reqs=8, num_ubatches=2
+        ),
+    ]
+    different_padding = [
+        BatchExecutionDescriptor(
+            cg_mode=CUDAGraphMode.FULL, num_tokens=512, num_reqs=8, num_ubatches=2
+        ),
+        BatchExecutionDescriptor(
+            cg_mode=CUDAGraphMode.FULL, num_tokens=384, num_reqs=8, num_ubatches=2
+        ),
+    ]
+
+    try:
+        for descriptors, expected_mode, expected_tokens in (
+            (matching, CUDAGraphMode.FULL, 512),
+            (different, CUDAGraphMode.NONE, 300),
+            (different_padding, CUDAGraphMode.NONE, 300),
+        ):
+            desc = dp_utils._sync_dbo_cudagraph_dispatch(
+                descriptors[rank],
+                fallback_num_tokens=300,
+                num_reqs=8,
+                num_active_loras=0,
+                dp_size=world_size,
+                dp_rank=rank,
+                parallel_config=parallel_config,
+                dp_group=dp_group,
+            )
+            assert desc.cg_mode == expected_mode
+            assert desc.num_tokens == expected_tokens
+            assert desc.num_ubatches == 2
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.cpu_test
+def test_dbo_cuda_graph_dispatch_agrees_across_real_dp_group():
+    mp.spawn(_dbo_dispatch_worker, args=(get_open_port(),), nprocs=2, join=True)

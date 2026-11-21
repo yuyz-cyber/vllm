@@ -10,7 +10,11 @@ import torch.distributed as dist
 from vllm.config import ParallelConfig
 from vllm.config.compilation import CUDAGraphMode
 from vllm.config.fault_tolerance import ft_tp_barrier_required
-from vllm.distributed.parallel_state import get_dp_group, get_tp_group
+from vllm.distributed.parallel_state import (
+    GroupCoordinator,
+    get_dp_group,
+    get_tp_group,
+)
 from vllm.v1.worker.dp_utils import should_skip_dp_coordination
 from vllm.v1.worker.gpu.cudagraph_utils import (
     BatchExecutionDescriptor,
@@ -44,6 +48,45 @@ class DPSyncState:
     # Whether every rank's scheduler found that none of its requests can use this
     # step's drafts, so all ranks skip drafting together.
     skip_drafts: bool = False
+
+
+def _sync_dbo_cudagraph_dispatch(
+    batch_desc: BatchExecutionDescriptor,
+    fallback_num_tokens: int,
+    num_reqs: int,
+    num_active_loras: int,
+    dp_size: int,
+    dp_rank: int,
+    parallel_config: ParallelConfig,
+    dp_group: GroupCoordinator | None,
+) -> BatchExecutionDescriptor:
+    """Return a DBO descriptor agreed by all live DP ranks."""
+    final_dispatch = torch.zeros(2, dp_size, dtype=torch.int32, device="cpu")
+    final_dispatch[0, dp_rank] = batch_desc.cg_mode.value
+    final_dispatch[1, dp_rank] = batch_desc.num_tokens
+    if dp_group is None:
+        final_dispatch[:] = final_dispatch[:, dp_rank, None].clone()
+    else:
+        dp_group.cpu_all_reduce_(final_dispatch)
+    if (
+        parallel_config.enable_fault_tolerance
+        and dp_group is not None
+        and (dead_dp_ranks := dp_group.dead_dp_ranks)
+    ):
+        final_dispatch = final_dispatch[
+            :, [r for r in range(dp_size) if r not in dead_dp_ranks]
+        ]
+    if torch.all(final_dispatch == final_dispatch[:, :1]).item():
+        return batch_desc
+    return replace(
+        batch_desc,
+        cg_mode=CUDAGraphMode.NONE,
+        num_tokens=fallback_num_tokens,
+        num_reqs=num_reqs,
+        uniform_token_count=None,
+        max_query_len=None,
+        num_active_loras=num_active_loras,
+    )
 
 
 def sync_cudagraph_and_dp_padding(
@@ -165,6 +208,18 @@ def sync_cudagraph_and_dp_padding(
                     num_reqs=num_reqs,
                     num_ubatches=num_ubatches,
                 )
+
+            dp_group = get_dp_group() if not should_skip_dp_coordination() else None
+            ubatch_desc = _sync_dbo_cudagraph_dispatch(
+                ubatch_desc,
+                ubatch_num_tokens,
+                num_reqs,
+                num_active_loras,
+                dp_size,
+                dp_rank,
+                parallel_config,
+                dp_group,
+            )
             # Refresh the token count to include CUDA graph padding.
             ubatch_num_tokens = ubatch_desc.num_tokens
             return ubatch_desc, DPSyncState(

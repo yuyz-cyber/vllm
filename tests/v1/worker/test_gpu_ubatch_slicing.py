@@ -261,7 +261,14 @@ def _sync_dp(
     reduced[5] = 8  # num_reqs
     reduced[6] = 0  # allow_skip_drafts
 
-    dp_group = SimpleNamespace(cpu_all_reduce_=lambda t: t.copy_(reduced))
+    def fake_all_reduce(tensor: torch.Tensor) -> None:
+        if tensor.shape[0] == 7:
+            tensor.copy_(reduced)
+        else:
+            tensor[0] = CUDAGraphMode.NONE.value
+            tensor[1] = max(num_tokens_per_rank)
+
+    dp_group = SimpleNamespace(cpu_all_reduce_=fake_all_reduce)
     with patch.object(dp_utils, "get_dp_group", lambda: dp_group):
         return dp_utils.sync_cudagraph_and_dp_padding(
             cudagraph_manager=cudagraph_manager,
