@@ -41,10 +41,14 @@ from vllm.v1.attention.backend import (
     CommonAttentionMetadata,
     MultipleOf,
 )
-from vllm.v1.attention.backends.utils import get_attn_type_from_layers
+from vllm.v1.attention.backends.utils import (
+    get_attn_type_from_layers,
+    get_mm_prefix_cudagraph_support,
+)
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     KVCacheLayout,
+    KVCacheSpec,
     is_quantized_kv_cache,
 )
 
@@ -830,6 +834,14 @@ class FlexAttentionMetadata:
 
 class FlexAttentionMetadataBuilder(AttentionMetadataBuilder[FlexAttentionMetadata]):
     _cudagraph_support: ClassVar[AttentionCGSupport] = AttentionCGSupport.ALWAYS
+
+    @classmethod
+    def get_cudagraph_support(
+        cls,
+        vllm_config: VllmConfig,
+        kv_cache_spec: KVCacheSpec,
+    ) -> AttentionCGSupport:
+        return get_mm_prefix_cudagraph_support(vllm_config, cls._cudagraph_support)
 
     def __init__(
         self,

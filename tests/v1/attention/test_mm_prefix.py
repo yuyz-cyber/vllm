@@ -874,3 +874,89 @@ def test_composite_shared_cache_across_image_and_causal_steps(
                     output.float(), expected, atol=2e-2, rtol=2e-2
                 )
             previous = end
+
+
+def test_mm_prefix_backends_cap_cudagraph_support(monkeypatch):
+    """Standalone mm_prefix-capable backends must cap CUDA graph support when
+    `is_mm_prefix_lm` is enabled so captured causal graphs cannot replay on
+    batches that require bidirectional multimodal prefix masking."""
+    from types import SimpleNamespace
+
+    from vllm.v1.attention.backend import AttentionCGSupport
+    from vllm.v1.attention.backends.flash_attn import FlashAttentionMetadataBuilder
+    from vllm.v1.attention.backends.flex_attention import (
+        FlexAttentionMetadataBuilder,
+    )
+    from vllm.v1.attention.backends.triton_attn import (
+        TritonAttentionMetadataBuilder,
+    )
+
+    monkeypatch.setattr(
+        FlashAttentionMetadataBuilder,
+        "_cudagraph_support",
+        AttentionCGSupport.ALWAYS,
+    )
+
+    builders = (
+        FlashAttentionMetadataBuilder,
+        TritonAttentionMetadataBuilder,
+        FlexAttentionMetadataBuilder,
+    )
+    spec = SimpleNamespace()
+
+    def _cfg(*, is_mm_prefix_lm: bool, layers: dict[str, object] | None = None):
+        return SimpleNamespace(
+            model_config=SimpleNamespace(is_mm_prefix_lm=is_mm_prefix_lm),
+            compilation_config=SimpleNamespace(static_forward_context=layers or {}),
+        )
+
+    causal_cfg = _cfg(is_mm_prefix_lm=False)
+    mm_full_cfg = _cfg(
+        is_mm_prefix_lm=True,
+        layers={"attn": SimpleNamespace(sliding_window=None)},
+    )
+    mm_clamped_sw_cfg = _cfg(
+        is_mm_prefix_lm=True,
+        layers={
+            "attn": SimpleNamespace(
+                sliding_window=128, mm_prefix_clamp_sliding_window=True
+            )
+        },
+    )
+    mm_unclamped_sw_cfg = _cfg(
+        is_mm_prefix_lm=True,
+        layers={
+            "attn": SimpleNamespace(
+                sliding_window=128, mm_prefix_clamp_sliding_window=False
+            )
+        },
+    )
+
+    for builder_cls in builders:
+        assert (
+            builder_cls.get_cudagraph_support(causal_cfg, spec)
+            == AttentionCGSupport.ALWAYS
+        )
+        assert (
+            builder_cls.get_cudagraph_support(mm_full_cfg, spec)
+            == AttentionCGSupport.UNIFORM_SINGLE_TOKEN_DECODE
+        )
+        assert (
+            builder_cls.get_cudagraph_support(mm_clamped_sw_cfg, spec)
+            == AttentionCGSupport.UNIFORM_SINGLE_TOKEN_DECODE
+        )
+        assert (
+            builder_cls.get_cudagraph_support(mm_unclamped_sw_cfg, spec)
+            == AttentionCGSupport.NEVER
+        )
+
+    # Cap must never upgrade a lower base support level.
+    monkeypatch.setattr(
+        FlashAttentionMetadataBuilder,
+        "_cudagraph_support",
+        AttentionCGSupport.NEVER,
+    )
+    assert (
+        FlashAttentionMetadataBuilder.get_cudagraph_support(mm_full_cfg, spec)
+        == AttentionCGSupport.NEVER
+    )

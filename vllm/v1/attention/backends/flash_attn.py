@@ -37,6 +37,7 @@ from vllm.v1.attention.backends.fa_utils import (
 from vllm.v1.attention.backends.utils import (
     fill_mm_prefix_query_ranges,
     get_dcp_local_seq_lens,
+    get_mm_prefix_cudagraph_support,
     get_num_attention_heads_from_layers,
 )
 from vllm.v1.attention.ops.dcp import (
@@ -725,7 +726,7 @@ class FlashAttentionMetadataBuilder(AttentionMetadataBuilder[FlashAttentionMetad
         vllm_config: "VllmConfig",
         kv_cache_spec: "KVCacheSpec",
     ) -> AttentionCGSupport:
-        return cls._cudagraph_support
+        return get_mm_prefix_cudagraph_support(vllm_config, cls._cudagraph_support)
 
     def _get_scheduler_metadata(
         self,

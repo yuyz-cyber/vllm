@@ -32,6 +32,7 @@ from vllm.v1.attention.backend import (
 )
 from vllm.v1.attention.backends.utils import (
     compute_mm_prefix_range_tensor,
+    get_mm_prefix_cudagraph_support,
     get_num_attention_heads_from_layers,
     set_triton_ptr_range,
 )
@@ -46,6 +47,7 @@ from vllm.v1.attention.ops.triton_unified_attention import (
 )
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
+    KVCacheSpec,
     KVQuantMode,
     get_kv_quant_mode,
     is_quantized_kv_cache,
@@ -97,6 +99,14 @@ class TritonAttentionMetadataBuilder(AttentionMetadataBuilder[TritonAttentionMet
     _cudagraph_support: ClassVar[AttentionCGSupport] = AttentionCGSupport.ALWAYS
     # Step-dependent fields reference persistent input buffers directly.
     supports_draft_decode_metadata_update = True
+
+    @classmethod
+    def get_cudagraph_support(
+        cls,
+        vllm_config: VllmConfig,
+        kv_cache_spec: KVCacheSpec,
+    ) -> AttentionCGSupport:
+        return get_mm_prefix_cudagraph_support(vllm_config, cls._cudagraph_support)
 
     def __init__(
         self,

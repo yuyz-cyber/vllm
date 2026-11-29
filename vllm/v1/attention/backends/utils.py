@@ -44,6 +44,7 @@ from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
 from vllm.multimodal.inputs import MultiModalFeatureSpec
 from vllm.v1.attention.backend import (
     AttentionBackend,
+    AttentionCGSupport,
     AttentionImpl,
     AttentionMetadata,
     CommonAttentionMetadata,
@@ -105,6 +106,43 @@ def compute_mm_prefix_ranges(
                 image_doc_ranges.append(r)
         req_doc_ranges[req_idx] = image_doc_ranges
     return req_doc_ranges
+
+
+def get_mm_prefix_cudagraph_support(
+    vllm_config: VllmConfig | None,
+    base_support: AttentionCGSupport,
+) -> AttentionCGSupport:
+    """Cap CUDA graph support when multimodal PrefixLM masking is active.
+
+    Dummy CUDA graph capture runs causal batches without `mm_prefix` ranges,
+    so replaying a captured graph on a batch that requires bidirectional image
+    attention silently drops the mask.  Single-token queries have no future
+    keys to unmask unless an unclamped sliding window can expose earlier keys
+    inside the same image range.
+    """
+    if (
+        vllm_config is None
+        or vllm_config.model_config is None
+        or not vllm_config.model_config.is_mm_prefix_lm
+    ):
+        return base_support
+    compilation_config = getattr(vllm_config, "compilation_config", None)
+    static_ctx = (
+        compilation_config.static_forward_context
+        if compilation_config is not None
+        else {}
+    )
+    has_unclamped_window = any(
+        getattr(layer, "sliding_window", None) is not None
+        and not getattr(layer, "mm_prefix_clamp_sliding_window", False)
+        for layer in static_ctx.values()
+    )
+    cap = (
+        AttentionCGSupport.NEVER
+        if has_unclamped_window
+        else AttentionCGSupport.UNIFORM_SINGLE_TOKEN_DECODE
+    )
+    return min(base_support, cap, key=lambda support: support.value)
 
 
 def compute_mm_prefix_range_tensor(
