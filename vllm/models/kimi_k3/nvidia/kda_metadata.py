@@ -21,7 +21,7 @@ from vllm.config import VllmConfig
 from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
 from vllm.utils.torch_utils import async_tensor_h2d
-from vllm.v1.attention.backend import AttentionCGSupport, CommonAttentionMetadata
+from vllm.v1.attention.backend import CommonAttentionMetadata
 from vllm.v1.attention.backends.gdn_attn import (
     GDNAttentionBackend,
     GDNAttentionMetadata,
@@ -212,10 +212,9 @@ class KimiK3KDAMetadata(GDNAttentionMetadata, RecoverSSMMetadata):
 
 
 class KimiK3KDAMetadataBuilder(GDNAttentionMetadataBuilder):
-    # Overrides GDN's UNIFORM_BATCH: adaptive verification requires ALWAYS from every
-    # builder, and KDA reads per-request offsets off device within a fixed k+1 window,
-    # so one k+1 graph replays any 1..k+1 mix.
-    _cudagraph_support = AttentionCGSupport.ALWAYS
+    # Inherits GDN's UNIFORM_BATCH + get_varlen_cudagraph_max_query_len:
+    # KDA reads per-request offsets off device within a fixed k+1 decode window,
+    # while prefill/mixed batches are not FULL-graph-safe.
     mamba_aligned_state_indices: torch.Tensor | None = None
     # Set by the specialized decode's deferred RecoverSSM (recoverssm/state.py).
     recoverssm_pending: torch.Tensor | None

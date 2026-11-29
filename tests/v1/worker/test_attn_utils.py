@@ -593,6 +593,47 @@ def test_dsv41_sparse_builders_keep_varlen_decode_graphs_only(
     )
 
 
+@pytest.mark.parametrize(
+    ("module_name", "backend_name"),
+    [
+        ("vllm.v1.attention.backends.mla.flashinfer_mla", "FlashInferMLABackend"),
+        ("vllm.models.kimi_k3.nvidia.kda_metadata", "KimiK3KDAAttentionBackend"),
+    ],
+    ids=["flashinfer_mla", "kimi_k3_kda"],
+)
+@pytest.mark.parametrize("num_speculative_tokens", [0, 7])
+def test_flashinfer_mla_and_kda_builders_keep_varlen_decode_graphs_only(
+    module_name, backend_name, num_speculative_tokens
+):
+    """FlashInfer MLA and Kimi-K3 KDA builders graph varlen decode but not
+    prefill, matching the contract introduced in #59986."""
+    backend = getattr(importlib.import_module(module_name), backend_name)
+    config: Any = SimpleNamespace(
+        speculative_config=SimpleNamespace(
+            num_speculative_tokens=num_speculative_tokens,
+            max_num_new_slots_for_drafting=0,
+        ),
+    )
+    spec = MLAAttentionSpec(
+        block_size=64, num_kv_heads=1, head_size=576, dtype=torch.bfloat16
+    )
+    group = AttentionGroup(backend, ["target"], spec, 0)
+    group.metadata_builders = [object.__new__(backend.get_builder_cls())]
+    groups = [[group]]
+
+    support = get_attn_cg_support(groups, config)
+    assert support.min_cg_support == AttentionCGSupport.UNIFORM_BATCH
+    assert support.min_cg_attn_backend == backend_name
+
+    decode_width = 1 + num_speculative_tokens
+    unsupported = attn_utils.get_varlen_cudagraph_unsupported_backend
+    assert unsupported(groups, config, decode_width) is None
+    assert unsupported(groups, config, decode_width + 1) == (
+        backend_name,
+        decode_width,
+    )
+
+
 def test_get_kv_sharing_fast_prefill_eligible_layers(monkeypatch: pytest.MonkeyPatch):
     """Fast prefill applies to the contiguous suffix of KV-sharing layers.
 
